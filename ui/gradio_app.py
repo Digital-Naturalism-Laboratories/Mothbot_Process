@@ -522,8 +522,30 @@ def app():
             #mothbot-tabs button[data-tab="pixel-mass"]:not(.selected) { border-bottom: 3px solid #ff8c00 !important; }
             #app-meta-row {
                 justify-content: flex-end;
+                align-items: center;
+                gap: 8px;
                 margin-top: 10px;
             }
+            /* "Need help?": a quiet link-like button beside the version badge; both keep their own width. */
+            #app-meta-badge {
+                flex: 0 0 auto !important;
+                width: auto !important;
+                min-width: 0 !important;
+            }
+            #app-meta-badge p { display: inline-block; }
+            #mini-dataset-btn {
+                flex: 0 0 auto !important;
+                width: auto !important;
+                white-space: nowrap;
+                background: none !important;
+                border: none !important;
+                box-shadow: none !important;
+                color: #666666 !important;
+                font-size: 12px !important;
+                font-weight: normal !important;
+                padding: 4px 6px !important;
+            }
+            #mini-dataset-btn:hover { color: #222222 !important; text-decoration: underline; }
             #app-meta-badge p {
                 margin: 0;
                 font-size: 12px;
@@ -1522,7 +1544,32 @@ def app():
         quit_yes_btn.click(fn=quit_app,   inputs=[], outputs=[quit_yes_btn, quit_confirm_row])
         
         with gr.Row(elem_id="app-meta-row"):
+            mini_open_btn = gr.Button(
+                "Need help? Export a mini-dataset for debugging",
+                size="sm", variant="secondary", scale=0, min_width=0, elem_id="mini-dataset-btn",
+            )
             gr.Markdown(APP_META_LABEL, elem_id="app-meta-badge")
+        # A small copy of a project for whoever is helping debug it (core/make_mini_project.py).
+        with gr.Group(visible=False) as mini_box:
+            gr.Markdown(MINI_DATASET_INTRO)
+            mini_folder = gr.Textbox(label="Folder to copy", interactive=True)
+            with gr.Row():
+                mini_make_btn = gr.Button("Export the mini-dataset", variant="primary", size="sm", scale=0, min_width=220)
+                mini_show_btn = gr.Button("Show the zip in its folder", size="sm", scale=0, min_width=200, visible=False)
+                mini_close_btn = gr.Button("Close", size="sm", scale=0, min_width=100)
+            mini_status = gr.Markdown("")
+        mini_zip_state = gr.State("")
+
+        mini_open_btn.click(
+            fn=lambda folder: (gr.update(visible=True), gr.update(value=folder or "")),
+            inputs=[deployment_path], outputs=[mini_box, mini_folder],
+        )
+        mini_close_btn.click(fn=lambda: gr.update(visible=False), inputs=[], outputs=[mini_box])
+        mini_make_btn.click(
+            fn=export_mini_dataset, inputs=[mini_folder],
+            outputs=[mini_status, mini_show_btn, mini_zip_state, mini_make_btn],
+        )
+        mini_show_btn.click(fn=reveal_in_file_manager, inputs=[mini_zip_state], outputs=[])
 
     return demo
 
@@ -1530,6 +1577,75 @@ def app():
 # ──────────────────────────────────────────────────────────────
 #  Functions called by the UI
 # ──────────────────────────────────────────────────────────────
+
+
+MINI_DATASET_INTRO = (
+    "**Export a mini-dataset for debugging**\n\n"
+    "Makes a small zip of a project to send to whoever is helping you. It keeps every folder, "
+    "the project's records, a list of every file, and one shrunk photo per folder with its "
+    "detections and patches. Nothing in your project is changed. The zip is saved in your Downloads folder."
+)
+
+
+def export_mini_dataset(folder):
+    """Writes a mini copy of *folder* to Downloads, showing progress. Yields
+    (status, show-button update, zip path, export-button update)."""
+    from core.make_mini_project import default_out_dir, fmt_size, make_mini_project
+
+    folder = (folder or "").strip().strip('"')
+    if not folder or not os.path.isdir(folder):
+        yield ("⚠️ Pick a project folder first: on the Setup tab, or paste its path here.",
+               gr.update(visible=False), "", gr.update(interactive=True))
+        return
+
+    holder = {}
+
+    def _run():
+        holder["result"] = make_mini_project(folder, default_out_dir())
+
+    status = "Starting…"
+    yield f"⏳ {status}", gr.update(visible=False), "", gr.update(interactive=False)
+    try:
+        for chunk in run_in_thread(_run):
+            if chunk is TICK:
+                continue
+            lines = [line.strip() for line in str(chunk).splitlines() if line.strip()]
+            if lines:
+                status = lines[-1]
+            yield f"⏳ {status}", gr.update(visible=False), "", gr.update(interactive=False)
+    except Exception as err:
+        yield f"❌ Couldn't make the mini-dataset: {err}", gr.update(visible=False), "", gr.update(interactive=True)
+        return
+
+    result = holder.get("result")
+    if result is None:
+        yield "⛔ Stopped before the zip was finished.", gr.update(visible=False), "", gr.update(interactive=True)
+        return
+    others = result.zipped_files - result.photos_kept
+    message = (
+        f"✅ Saved **{os.path.basename(result.zip_path)}** ({fmt_size(result.zip_bytes)}) in "
+        f"`{os.path.dirname(result.zip_path)}`. Send it to whoever is helping you.\n\n"
+        f"It holds {result.photos_kept:,} photos and {others:,} other files, from the "
+        f"{result.project_files:,} files ({fmt_size(result.project_bytes)}) in the folder."
+    )
+    if result.problems:
+        message += f" {len(result.problems):,} files couldn't be read; the zip's README lists them."
+    yield message, gr.update(visible=True), result.zip_path, gr.update(interactive=True)
+
+
+def reveal_in_file_manager(path):
+    """Opens the file manager with *path* selected (Explorer, Finder) or its folder (Linux)."""
+    if not path or not os.path.exists(path):
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer", f"/select,{os.path.normpath(path)}"])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", path])
+        else:
+            subprocess.Popen(["xdg-open", os.path.dirname(path)])
+    except Exception as err:
+        logging.getLogger(__name__).warning("Could not open the file manager for %s: %s", path, err)
 
 
 def generate_deployment_name(project, site, device, deploy_date):

@@ -28,14 +28,14 @@ TICK = object()
 # Folder / file discovery
 # ---------------------------------------------------------------------------
 
-# Matches "YYYY-MM-DD" or "Prefix_YYYY-MM-DD"
-NIGHTLY_REGEX = re.compile(
-    r"^(?:\d{4}-\d{2}-\d{2}|[A-Za-z0-9]+_\d{4}-\d{2}-\d{2})$"
-)
+# A folder name ending in a date: "YYYY-MM-DD" alone or after "_" or "-"
+# ("superDorada_2026-08-11"). The same test as the session-folder rule
+# (core/session_folders.ends_in_date) and Mothbot Classify.
+NIGHTLY_REGEX = re.compile(r"^(?:.*[_-])?\d{4}-\d{2}-\d{2}$")
 
 
 def find_date_folders(directory):
-    """Recursively find date-formatted folders (YYYY-MM-DD or Prefix_YYYY-MM-DD)."""
+    """Recursively find folders whose name ends in a date (see NIGHTLY_REGEX)."""
     folders = []
     if NIGHTLY_REGEX.match(os.path.basename(directory)):
         folders.append(directory)
@@ -123,9 +123,9 @@ def find_detection_matches_processed(dataset_root, source_folder=None):
     dataset_root : str
         Top-level folder the user chose to process.
     source_folder : str | None
-        If provided, only return matches whose source image is directly inside
-        *source_folder*.  If None, all images under *dataset_root* (excluding
-        the ``_processed`` sub-tree) are considered.
+        If provided, only return matches whose source image is in a session
+        folder at or under *source_folder*.  If None, every session folder
+        under *dataset_root* is considered.
 
     Returns
     -------
@@ -136,8 +136,11 @@ def find_detection_matches_processed(dataset_root, source_folder=None):
     """
     # Import here to avoid circular imports
     from core.paths import get_json_output_path
+    from core.session_folders import session_images
 
-    jpg_files = find_images_recursive(source_folder if source_folder is not None else dataset_root)
+    # The photos directly in session folders only (core/session_folders.py): not
+    # reference photos inside a session, nor stray photos beside session folders.
+    jpg_files = session_images(source_folder if source_folder is not None else dataset_root, dataset_root)
 
     hu_matches = []
     bot_matches = []

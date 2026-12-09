@@ -24,7 +24,8 @@ from pathlib import Path
 import tomllib
 import gradio as gr
 
-from core.common import run_in_thread, request_cancel, find_images_recursive, TICK
+from core.common import run_in_thread, request_cancel, TICK
+from core.session_folders import session_images
 from core.preview import get_preview, clear_preview, emit_preview
 from ui.tray import start_tray
 from ui.single_instance import ensure_single_instance
@@ -57,6 +58,7 @@ from core.projects import (
     project_root_for,
     write_marker as write_project_marker,
 )
+from core import session_folders
 from ui.session_tree import (
     SESSION_TREE_CSS,
     SESSION_TREE_JS,
@@ -659,6 +661,8 @@ def app():
                 # The tree writes {"selected": [...], "collapsed": [...]} here (hidden by CSS;
                 # it has to stay rendered for the browser script to reach it).
                 tree_state_box = gr.Textbox(value="", elem_id="mb-tree-state", show_label=False, container=False)
+                # The tree's mark buttons write {"project", "rel", "mark"} here (hidden by CSS).
+                tree_mark_box = gr.Textbox(value="", elem_id="mb-tree-mark", show_label=False, container=False)
 
                 # Move a deployment (photos and results together) to another project.
                 with gr.Accordion("Move a deployment to another project", open=False, visible=False) as move_box:
@@ -1496,6 +1500,14 @@ def app():
             outputs=[selected_paths, continue_process_btn, meta_manual_folder_choices, meta_tree],
             show_progress="hidden",
         )
+        # A mark button in the tree ("Use as session folder", "Not a session", "Remove
+        # mark") → write _processed/session-folders.json and rescan.
+        tree_mark_box.input(
+            fn=apply_session_mark,
+            inputs=[tree_mark_box, deployment_path, tree_state_box],
+            outputs=_scan_outputs,
+            show_progress="minimal",
+        )
         # Insert Metadata's own tree → the nights the manual metadata applies to.
         meta_tree_state_box.input(
             fn=apply_meta_tree_selection,
@@ -1971,12 +1983,14 @@ def show_scanning_status(folder_path):
     return gr.update(label="Status", value=f"Scanning for image collections in:\n{folder_path}\n…", visible=True)
 
 
-def scan_deployment_folder(folder_path, picker_error_message=""):
+def scan_deployment_folder(folder_path, picker_error_message="", keep_selected=None):
     """Scan *folder_path* and return UI updates. A scan that fails shows its error in
     the status box (and the log) instead of leaving the collection list silently empty —
-    the packaged app has no console, so Gradio's own traceback would be lost."""
+    the packaged app has no console, so Gradio's own traceback would be lost.
+
+    *keep_selected*: tree keys to keep ticked (a rescan after marking a folder)."""
     try:
-        return _scan_deployment_folder(folder_path, picker_error_message)
+        return _scan_deployment_folder(folder_path, picker_error_message, keep_selected)
     except Exception as exc:
         logger.exception("Scanning projects folder %r failed", folder_path)
         return _scan_failed_outputs(
@@ -1985,7 +1999,7 @@ def scan_deployment_folder(folder_path, picker_error_message=""):
         )
 
 
-def _scan_deployment_folder(folder_path, picker_error_message=""):
+def _scan_deployment_folder(folder_path, picker_error_message="", keep_selected=None):
     """Scan *folder_path* for image collections (raw and externally-processed)
     and return UI updates.
 
@@ -2040,6 +2054,11 @@ def _scan_deployment_folder(folder_path, picker_error_message=""):
     default_project = None if holds_projects(folder_path) else os.path.abspath(folder_path)
     _SCAN_DEFAULT_PROJECT[os.path.abspath(folder_path)] = default_project
 
+    # Which folders are session folders (core/session_folders.py). Only those can be
+    # ticked; the others are shown greyed with the reason, and can be marked by hand.
+    session_kinds, missing_marks, kept_on_first_run = _classify_scanned_folders(
+        folder_path, raw_matches, external_matches, default_project)
+
     def _make_entry(p, folder_root, label_prefix, is_external):
         try:
             rel = os.path.relpath(p, folder_path)
@@ -2088,13 +2107,15 @@ def _scan_deployment_folder(folder_path, picker_error_message=""):
         if pipeline_tags:
             label += f"  |  {pipeline_tags}"
 
-        choices.append((label, value))
+        session = session_kinds.get(os.path.abspath(p))
         leaves.append(make_leaf(value, rel, jpeg_count, runs, ps, is_external, is_legacy,
-                                no_project=project_root is None))
-        mapping[value] = os.path.abspath(p)
-        if is_external:
-            external_keys.add(value)
-        elif is_legacy:
+                                no_project=project_root is None, session=session))
+        if session is None or session["isSession"]:
+            choices.append((label, value))
+            mapping[value] = os.path.abspath(p)
+            if is_external:
+                external_keys.add(value)
+        if not is_external and is_legacy:
             patches_dir_lc = os.path.join(p, "patches")
             json_count_lc = len(glob.glob(os.path.join(glob.escape(p), "*_botdetection.json")))
             patch_count_lc = _count_matching_files(patches_dir_lc, ("*.jpg", "*.jpeg")) if os.path.isdir(patches_dir_lc) else 0
@@ -2120,6 +2141,21 @@ def _scan_deployment_folder(folder_path, picker_error_message=""):
 
     any_legacy = bool(lc_choices)
     collapsed = load_collapsed(folder_path)
+    selected = [key for key in (keep_selected or []) if key in mapping]
+    selected_paths, continue_update = (
+        confirm_selection(selected, mapping, external_keys, folder_path) if selected
+        else ([], gr.update(interactive=False, visible=True)))
+    status_update = gr.update(value="", visible=False)
+    if kept_on_first_run:
+        one = len(kept_on_first_run) == 1
+        head = ("Kept 1 folder without a date in its name as a session folder, because it was processed before:"
+                if one else f"Kept {len(kept_on_first_run)} folders without a date in their names as session folders, "
+                "because they were processed before:")
+        status_update = gr.update(
+            label="Session folders", visible=True,
+            value=(head + "\n" + "\n".join(f"  {rel}" for rel in sorted(kept_on_first_run))
+                   + "\n" + ("It's" if one else "They're") + " marked in _processed/session-folders.json. "
+                   "Mark or unmark folders in the tree below."))
     status = (
         f"Selected folder: {folder_path}\n"
         f"Found {len(raw_matches)} raw collection(s)"
@@ -2127,22 +2163,23 @@ def _scan_deployment_folder(folder_path, picker_error_message=""):
         + ("\n⚠️  Legacy-format collections detected — see the Legacy Converter tab." if any_legacy else "")
     )
     return (
-        gr.update(value="", visible=False),
+        status_update,
         # The flat list stays hidden: the session tree is the Setup picker now.
-        gr.update(choices=choices, value=[], visible=False),
+        gr.update(choices=choices, value=selected, visible=False),
         mapping,
         "Select All",
-        gr.update(interactive=False, visible=True),
-        [],
+        continue_update,
+        selected_paths,
         gr.update(visible=False),  # toggle_all_btn: the tree has its own Select all
         external_keys,
         folder_path,  # dataset_root_state
         gr.update(visible=any_legacy),  # legacy_converter_tab
         gr.update(choices=lc_choices, value=[c[1] for c in lc_choices], visible=any_legacy),  # lc_folder_choices
         gr.update(interactive=any_legacy),  # lc_run_btn
-        gr.update(choices=choices, value=[]),  # meta_manual_folder_choices
-        gr.update(value=tree_html(folder_path, leaves, collapsed), visible=True),  # session_tree
-        _meta_tree_html(folder_path, leaves, collapsed, []),  # meta_tree
+        gr.update(choices=choices, value=selected),  # meta_manual_folder_choices
+        gr.update(value=tree_html(folder_path, leaves, collapsed, selected, missing_marks=missing_marks,
+                                  mark_box="mb-tree-mark"), visible=True),  # session_tree
+        _meta_tree_html(folder_path, leaves, collapsed, selected),  # meta_tree
         leaves,  # tree_leaves_state
         *_project_prompt_outputs(folder_path, unresolved),
         # The older-layout move is no longer offered: the folder holding _processed is
@@ -2166,6 +2203,87 @@ def find_processed_folders(directory, processed_dir_name="_processed"):
 
 # Scanned folder -> project its new photos go into (None: it holds projects, so Setup asks).
 _SCAN_DEFAULT_PROJECT = {}
+
+
+def _classify_scanned_folders(folder_path, raw_matches, external_matches, default_project):
+    """The session-folder rule for every scanned folder, per project.
+
+    Returns ``({absolute folder: session info for make_leaf}, missing marks,
+    folders kept as sessions on this first run with the rule)``. Results without
+    photos (external) are judged by the raw folder they belong to.
+    """
+    by_project = {}  # project -> {folder as judged: scanned folder}
+    for p in raw_matches:
+        project = project_root_for(p) or default_project
+        by_project.setdefault(project, {})[os.path.abspath(p)] = os.path.abspath(p)
+    for p in external_matches:
+        owner = project_root_for(p)
+        if not owner:
+            continue
+        rel = os.path.relpath(p, os.path.join(owner, "_processed")).replace(os.sep, "/")
+        raw = os.path.abspath(os.path.join(owner, *raw_rel_for(owner, rel).split("/")))
+        by_project.setdefault(owner, {})[raw] = os.path.abspath(p)
+
+    infos, missing, kept = {}, [], []
+    for project, folders in by_project.items():
+        markable = project is not None
+        root = project or os.path.abspath(folder_path)
+        if markable and os.path.isdir(os.path.join(project, "_processed")):
+            try:
+                rels = [session_folders.rel_in_project(project, f) for f in folders]
+                kept += [os.path.join(os.path.basename(project), *r.split("/")) for r in
+                         session_folders.first_run_marks(project, rels)]
+            except OSError as exc:
+                logger.warning("Couldn't write the session-folder marks for %r: %s", project, exc)
+        marks = session_folders.read_marks(project) if markable else session_folders.Marks(exists=True)
+        kinds = session_folders.classify_project(root, list(folders), marks)
+        for judged, scanned in folders.items():
+            kind = kinds[judged]
+            rel = session_folders.rel_in_project(root, judged)
+            infos[scanned] = {
+                "kind": kind.kind,
+                "isSession": kind.is_session,
+                "reason": kind.reason(),
+                "marked": ("session" if rel in marks.sessions else
+                           "not_session" if rel in marks.not_sessions else None),
+                "project": project if markable else "",
+                "rel": rel,
+            }
+        if markable and marks.exists:
+            for rel, mark in session_folders.missing_marks(project, marks):
+                missing.append({"project": project, "projectName": os.path.basename(project),
+                                "rel": rel, "mark": mark})
+    return infos, missing, kept
+
+
+def apply_session_mark(mark_text, folder_path, tree_state=""):
+    """A mark button in the tree: write the mark, then rescan, keeping what was ticked."""
+    try:
+        data = json.loads(mark_text or "{}")
+    except ValueError:
+        return tuple(gr.update() for _ in _scan_failed_outputs(""))
+    project = str(data.get("project") or "")
+    rel = session_folders.norm_rel(data.get("rel"))
+    mark = {"session": "session", "not_session": "not_session", "clear": None}.get(data.get("mark"), "?")
+    message, failed = "", False
+    if not project or not os.path.isdir(project) or mark == "?":
+        message, failed = "That folder can't be marked: it isn't in a project.", True
+    else:
+        try:
+            session_folders.set_mark(project, rel, mark)
+            name = rel or os.path.basename(project)
+            message = {
+                "session": f"Marked {name} as a session folder: its photos will be processed.",
+                "not_session": f"Marked {name} as not a session: its photos won't be processed.",
+                None: f"Removed the mark from {name}: the folder-name rule applies again.",
+            }[mark]
+        except OSError as exc:
+            logger.exception("Writing the session-folder mark for %r failed", rel)
+            message, failed = f"The mark wasn't saved: {exc}", True
+    selected, _collapsed = parse_tree_state(tree_state)
+    outputs = list(scan_deployment_folder(folder_path, "", keep_selected=selected))
+    outputs[0] = gr.update(label="Not marked" if failed else "Session folders", value=message, visible=True)
+    return tuple(outputs)
 
 
 def _project_note(folder_path, default_project, collections):
@@ -2829,7 +2947,7 @@ def load_image_for_calibration(selected_folders):
         return (_calib_viewer_html(), "No collection selected.", *_RESET)
     entry = selected_folders[0]
     folder = entry["path"] if isinstance(entry, dict) else entry
-    images = find_images_recursive(folder)
+    images = session_images(folder, entry.get("dataset_root") if isinstance(entry, dict) else None)
     if not images:
         return (_calib_viewer_html(message="No source images found in collection."),
                 "No source images found in collection.", *_RESET)

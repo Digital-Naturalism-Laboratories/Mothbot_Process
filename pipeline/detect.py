@@ -30,6 +30,7 @@ from core.common import (
     configure_torch_threads,
     print_device_info,
 )
+from core.session_folders import session_images
 from core.paths import (
     get_processed_folder,
     get_json_output_path,
@@ -1065,7 +1066,9 @@ def run(
     print(f"Processing {input_path} with model {YOLO_MODEL} and image size {IMGSZ}")
     print(f"Outputs will be written to: {DATASET_ROOT}/_processed/")
 
-    images = find_images_recursive(input_path)
+    # The photos directly in session folders (core/session_folders.py): reference
+    # photos inside a session and stray photos beside session folders are left out.
+    images = session_images(input_path, DATASET_ROOT)
     print(f"{len(images)} images found to process")
 
     process_image_list(images, dataset_root=DATASET_ROOT)

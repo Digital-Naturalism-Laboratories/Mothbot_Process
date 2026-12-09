@@ -80,11 +80,12 @@ def parse_tree_state(text):
 #  Tree payload
 # ──────────────────────────────────────────────────────────────
 
-def make_leaf(key, rel_path, photos, runs, pipeline_flags, is_external, is_legacy, no_project=False):
+def make_leaf(key, rel_path, photos, runs, pipeline_flags, is_external, is_legacy, no_project=False, session=None):
     """One scanned folder, in the shape the browser tree draws.
 
     *runs* is ``_detection_run_summaries()``'s result and *pipeline_flags* is
-    ``_check_pipeline_status()``'s, both from ``gradio_app``.
+    ``_check_pipeline_status()``'s, both from ``gradio_app``. *session* is what the
+    session-folder rule says about the folder (``gradio_app._classify_scanned_folders``).
     """
     current = runs.get("current") or None
     leaf = {
@@ -110,6 +111,13 @@ def make_leaf(key, rel_path, photos, runs, pipeline_flags, is_external, is_legac
         "human": [int(runs.get("human_patches", 0)), int(runs.get("human_photos", 0))],
         "noProject": bool(no_project),
     }
+    if session:
+        # Not a session folder: shown greyed with the reason, and can't be ticked.
+        leaf["skip"] = "" if session.get("isSession") else (session.get("reason") or "not a session folder")
+        leaf["kind"] = session.get("kind") or ""
+        leaf["marked"] = session.get("marked")
+        leaf["markProject"] = session.get("project") or ""
+        leaf["markRel"] = session.get("rel") or ""
     return leaf
 
 
@@ -141,16 +149,22 @@ def build_tree(root_name, leaves):
         out = {"id": node["id"], "name": node["name"], "kids": kids}
         if node["leaf"] is not None:
             out["leaf"] = node["leaf"]
+        # A folder directly holding session folders is a deployment (the session-folder rule).
+        if any(k.get("leaf") and k["leaf"].get("skip") == "" for k in kids):
+            out["dep"] = True
         return out
 
     return finish(root)["kids"]
 
 
-def tree_html(folder_path, leaves, collapsed=None, selected=None, tree_id="mb-session-tree", state_box="mb-tree-state"):
+def tree_html(folder_path, leaves, collapsed=None, selected=None, tree_id="mb-session-tree", state_box="mb-tree-state",
+              missing_marks=None, mark_box=""):
     """A tree's container: the browser script draws the rows from its payload.
 
     Several trees can be on the page (Setup, Insert Metadata); each has its own
-    *tree_id* and writes its selection into the hidden textbox *state_box*.
+    *tree_id* and writes its selection into the hidden textbox *state_box*. A tree
+    with a *mark_box* shows the session-folder mark buttons, which write into it.
+    *missing_marks* lists marks whose folder is gone, each with a Remove button.
     """
     if not leaves:
         return ""
@@ -161,6 +175,8 @@ def tree_html(folder_path, leaves, collapsed=None, selected=None, tree_id="mb-se
         "nodes": build_tree(root_name, leaves),
         "collapsed": list(collapsed or []),
         "selected": list(selected or []),
+        "missingMarks": list(missing_marks or []) if mark_box else [],
+        "markBox": mark_box or "",
         "version": time.time(),
     }
     data = html.escape(json.dumps(payload, separators=(",", ":")), quote=True)
@@ -185,7 +201,9 @@ SESSION_TREE_JS = r"""
                         return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c];
                     });
                 };
-                function needsWork(l) { return !(l.d && l.c && l.i); }
+                // Folders the session-folder rule leaves out are shown but can't be ticked.
+                function usable(l) { return !l.skip; }
+                function needsWork(l) { return usable(l) && !(l.d && l.c && l.i); }
                 function nextStep(l) {
                     if (!l.d) return 'needs detection';
                     if (!l.c) return 'needs clustering';
@@ -198,6 +216,7 @@ SESSION_TREE_JS = r"""
                     return out;
                 }
                 function matches(T, l, path) {
+                    if (T.filter !== 'all' && !usable(l)) return false;
                     if (T.filter === 'todo' && !needsWork(l)) return false;
                     if (T.filter === 'done' && needsWork(l)) return false;
                     if (T.query && path.toLowerCase().indexOf(T.query) < 0) return false;
@@ -211,6 +230,7 @@ SESSION_TREE_JS = r"""
                     return out;
                 }
                 function checkState(T, list) {
+                    list = list.filter(usable);
                     var n = 0;
                     list.forEach(function(l) { if (T.sel[l.key]) n++; });
                     return n === 0 ? 'none' : n === list.length ? 'all' : 'some';
@@ -228,6 +248,20 @@ SESSION_TREE_JS = r"""
                     var cov = (l.photos && l.runPhotos < l.photos) ? ' <em>on ' + fmt(l.runPhotos) + '/' + fmt(l.photos) + '</em>' : '';
                     return '<span class="mbt-run">' + esc(l.model) + ': <b>🦋 ' + fmt(l.patches) + '</b>' + cov + '</span>';
                 }
+                function markButton(T, l) {
+                    if (!T.payload.markBox || !l.markProject) return '';
+                    function b(mark, label, title, hover) {
+                        return '<button type="button" class="mbt-mark' + (hover ? ' mbt-hover' : '') + '" data-mark="' + mark + '" data-project="' + esc(l.markProject) +
+                            '" data-rel="' + esc(l.markRel) + '" title="' + esc(title) + '">' + label + '</button>';
+                    }
+                    if (l.marked) return b('clear', 'Remove mark', 'Go back to the folder-name rule for this folder', !l.skip);
+                    if (l.skip) {
+                        var title = 'Process the photos directly in this folder, as one session folder. Without a date in its name, its sessions come from the photo times (noon to noon).';
+                        if (l.kind === 'inside_session') title += ' The session folder it is in would then hold a session folder, so that folder\'s own photos would be left out.';
+                        return b('session', 'Use as session folder', title, false);
+                    }
+                    return b('not_session', 'Not a session', "Don't process the photos in this folder", true);
+                }
                 function extras(l) {
                     var bits = [];
                     if (l.noProject) bits.push('no project yet: choose one above');
@@ -236,21 +270,26 @@ SESSION_TREE_JS = r"""
                     (l.earlier || []).forEach(function(r) { bits.push('earlier ' + esc(r.model) + ': 🦋 ' + fmt(r.patches)); });
                     if (l.human && l.human[0]) bits.push('human: 🦋 ' + fmt(l.human[0]) + ' on ' + fmt(l.human[1]) + ' photo' + (l.human[1] === 1 ? '' : 's'));
                     if (l.pm) bits.push('✓ PixMass');
+                    if (l.skip) bits.unshift('left out: ' + esc(l.skip));
+                    else if (l.marked === 'session') bits.unshift('marked as a session folder');
                     return bits.join(' · ');
                 }
-                function row(T, node, depth, list, isGroup, hasKids, right, small) {
+                function row(T, node, depth, list, isGroup, hasKids, right, small, button) {
                     var st = checkState(T, list);
+                    var none = !list.some(usable);
                     var open = !T.collapsed[node.id];
                     var caret = hasKids
                         ? '<button type="button" class="mbt-caret" data-toggle="' + esc(node.id) + '" aria-expanded="' + open + '" title="' + (open ? 'Collapse' : 'Expand') + '">▼</button>'
                         : '<span></span>';
-                    return '<div class="mbt-row' + (isGroup ? ' mbt-group mbt-depth' + Math.min(depth, 2) : ' mbt-leaf') + (!isGroup && st === 'all' ? ' mbt-selected' : '') + '" style="padding-left:' + (depth * 18 + 4) + 'px">' +
+                    return '<div class="mbt-row' + (isGroup ? ' mbt-group mbt-depth' + Math.min(depth, 2) : ' mbt-leaf') + (!isGroup && st === 'all' ? ' mbt-selected' : '') + (none ? ' mbt-skip' : '') + '" style="padding-left:' + (depth * 18 + 4) + 'px">' +
                         caret +
-                        '<input type="checkbox" data-check="' + esc(node.id) + '"' + (st === 'all' ? ' checked' : '') + (st === 'some' ? ' data-ind="1"' : '') + ' aria-label="Select ' + esc(node.name) + '">' +
-                        '<span class="mbt-name" title="' + esc(node.leaf ? node.leaf.rel : node.id) + '">' + esc(node.name) + (small ? '<small>' + small + '</small>' : '') + '</span>' +
+                        '<input type="checkbox" data-check="' + esc(node.id) + '"' + (st === 'all' ? ' checked' : '') + (st === 'some' ? ' data-ind="1"' : '') + (none ? ' disabled' : '') + ' aria-label="Select ' + esc(node.name) + '">' +
+                        '<span class="mbt-name" title="' + esc(node.leaf ? node.leaf.rel : node.id) + '">' + esc(node.name) + (node.dep ? '<span class="mbt-tag">deployment</span>' : '') + (button || '') + (small ? '<small>' + small + '</small>' : '') + '</span>' +
                         '<span class="mbt-cells">' + right + '</span></div>';
                 }
                 function groupCells(all) {
+                    all = all.filter(usable);
+                    if (!all.length) return '<span></span><span class="mbt-run"></span><span></span><span class="mbt-skiptxt">left out</span>';
                     var photos = 0, bugs = 0, todo = 0;
                     all.forEach(function(l) { photos += l.photos; bugs += l.patches; if (needsWork(l)) todo++; });
                     var done = all.length - todo;
@@ -260,6 +299,7 @@ SESSION_TREE_JS = r"""
                         '<span class="' + (todo ? 'mbt-todo' : 'mbt-done') + '">' + (todo ? todo + ' need' + (todo === 1 ? 's' : '') + ' work' : 'all done') + '</span>';
                 }
                 function leafCells(l) {
+                    if (l.skip) return '<span>' + (l.photos ? fmt(l.photos) : '') + '</span>' + runCell(l) + '<span>' + pips(l) + '</span><span class="mbt-skiptxt">left out</span>';
                     var ns = nextStep(l);
                     return '<span>' + (l.photos ? fmt(l.photos) : '') + '</span>' + runCell(l) +
                         '<span>' + pips(l) + '</span><span class="' + (ns === 'done' ? 'mbt-done' : 'mbt-todo') + '">' + ns + '</span>';
@@ -271,17 +311,21 @@ SESSION_TREE_JS = r"""
                     var kids = node.kids || [];
                     if (!kids.length) {
                         var ex = extras(node.leaf);
-                        return row(T, node, depth, vis, false, false, leafCells(node.leaf), ex ? '<span class="mbt-extra">' + ex + '</span>' : '');
+                        return row(T, node, depth, vis, false, false, leafCells(node.leaf), ex ? '<span class="mbt-extra">' + ex + '</span>' : '', markButton(T, node.leaf));
                     }
                     var all = allLeaves(node, []);
-                    var n = all.length;
+                    var n = all.filter(usable).length;
+                    var left = all.length - n;
                     var groups = kids.filter(function(k) { return k.kids && k.kids.length; }).length;
-                    var small = (groups ? groups + ' folder' + (groups === 1 ? '' : 's') + ' · ' : '') + n + ' night' + (n === 1 ? '' : 's');
+                    var small = (groups ? groups + ' folder' + (groups === 1 ? '' : 's') + ' · ' : '') + n + ' night' + (n === 1 ? '' : 's') +
+                        (left ? ' · ' + left + ' left out' : '');
                     var out = row(T, node, depth, vis, true, true, groupCells(all), small);
                     if (!T.collapsed[node.id]) {
                         // A folder that holds photos itself and also has sub-folders gets its own row.
                         if (node.leaf && matches(T, node.leaf, p)) {
-                            out += row(T, { id: node.id + '::self', name: '(photos directly in ' + node.name + ')', leaf: node.leaf }, depth + 1, [node.leaf], false, false, leafCells(node.leaf), extras(node.leaf));
+                            var exSelf = extras(node.leaf);
+                            out += row(T, { id: node.id + '::self', name: '(photos directly in ' + node.name + ')', leaf: node.leaf }, depth + 1, [node.leaf], false, false, leafCells(node.leaf),
+                                exSelf ? '<span class="mbt-extra">' + exSelf + '</span>' : '', markButton(T, node.leaf));
                         }
                         kids.forEach(function(k) { out += renderNode(T, k, depth + 1, p); });
                     }
@@ -309,18 +353,27 @@ SESSION_TREE_JS = r"""
                     return found || '';
                 }
                 function summary(T) {
-                    var sel = T.leaves.filter(function(l) { return T.sel[l.key]; });
+                    var sel = T.leaves.filter(function(l) { return T.sel[l.key] && usable(l); });
                     var photos = 0, undetected = 0;
                     sel.forEach(function(l) { photos += l.photos; if (!l.d) undetected++; });
                     if (!sel.length) return '<span class="mbt-sum">Nothing selected yet. Tick the folders to use.</span>';
                     return '<span class="mbt-sum"><b>' + sel.length + '</b> folder' + (sel.length === 1 ? '' : 's') + ' selected · ' + fmt(photos) + ' photo' + (photos === 1 ? '' : 's') +
                         (undetected ? ' · ' + undetected + ' not detected yet' : '') + '</span>';
                 }
+                function missingMarks(T) {
+                    var list = T.payload.missingMarks || [];
+                    if (!list.length) return '';
+                    return '<div class="mbt-missing"><b>Marked folders that aren’t there any more</b> (renamed or moved outside Process):' +
+                        list.map(function(m) {
+                            return '<div>' + esc(m.projectName + '/' + (m.rel || '')) + ' <small>(marked ' + (m.mark === 'session' ? 'as a session folder' : 'not a session') + ')</small>' +
+                                '<button type="button" class="mbt-mark" data-mark="clear" data-project="' + esc(m.project) + '" data-rel="' + esc(m.rel) + '">Remove</button></div>';
+                        }).join('') + '</div>';
+                }
                 function render(root) {
                     var T = trees[root.id];
                     if (!T || !T.payload) return;
                     var counts = { all: T.leaves.length, todo: 0, done: 0 };
-                    T.leaves.forEach(function(l) { if (needsWork(l)) counts.todo++; else counts.done++; });
+                    T.leaves.forEach(function(l) { if (!usable(l)) return; if (needsWork(l)) counts.todo++; else counts.done++; });
                     var body = '';
                     (T.payload.nodes || []).forEach(function(n) { body += renderNode(T, n, 0, ''); });
                     if (!body) body = '<div class="mbt-empty">No folders match. Choose “All” or clear the search.</div>';
@@ -343,7 +396,7 @@ SESSION_TREE_JS = r"""
                         '</div>' +
                         '<div class="mbt-head"><span></span><span></span><span>' + esc(T.payload.root) + '</span>' +
                             '<span class="mbt-cells"><span>photos</span><span class="mbt-run">current detection run</span><span>stages</span><span>next step</span></span></div>' +
-                        '<div class="mbt-rows">' + body + '</div>' +
+                        '<div class="mbt-rows">' + body + '</div>' + missingMarks(T) +
                         '<div class="mbt-foot">' + summary(T) + '<span class="mbt-legend">' +
                             'D detect · C cluster · I ID · M metadata · E exif &nbsp;·&nbsp; 🦋 insects found by the current run</span></div>';
                     root.querySelectorAll('input[data-ind]').forEach(function(el) { el.indeterminate = true; });
@@ -361,7 +414,7 @@ SESSION_TREE_JS = r"""
                         var box = document.querySelector('#' + id + ' textarea, #' + id + ' input');
                         if (!box) return;
                         box.value = JSON.stringify({
-                            selected: T.leaves.filter(function(l) { return T.sel[l.key]; }).map(function(l) { return l.key; }),
+                            selected: T.leaves.filter(function(l) { return T.sel[l.key] && usable(l); }).map(function(l) { return l.key; }),
                             collapsed: Object.keys(T.collapsed).filter(function(k) { return T.collapsed[k]; })
                         });
                         box.dispatchEvent(new Event('input', { bubbles: true }));
@@ -396,6 +449,20 @@ SESSION_TREE_JS = r"""
                     var root = treeOf(e.target);
                     if (!root) return;
                     var T = trees[root.id];
+                    var mk = e.target.closest('[data-mark]');
+                    if (mk) {
+                        var boxId = T.payload.markBox;
+                        var markBox = boxId && document.querySelector('#' + boxId + ' textarea, #' + boxId + ' input');
+                        if (!markBox) return;
+                        mk.disabled = true;
+                        mk.textContent = 'Saving…';
+                        markBox.value = JSON.stringify({
+                            project: mk.getAttribute('data-project'), rel: mk.getAttribute('data-rel'),
+                            mark: mk.getAttribute('data-mark'), t: Date.now()
+                        });
+                        markBox.dispatchEvent(new Event('input', { bubbles: true }));
+                        return;
+                    }
                     var t = e.target.closest('[data-toggle]');
                     if (t) {
                         var id = t.getAttribute('data-toggle');
@@ -408,7 +475,7 @@ SESSION_TREE_JS = r"""
                     if (!a) return;
                     var act = a.getAttribute('data-act');
                     if (act === 'todo') T.leaves.forEach(function(l) { T.sel[l.key] = needsWork(l); });
-                    if (act === 'all') T.leaves.forEach(function(l) { T.sel[l.key] = true; });
+                    if (act === 'all') T.leaves.forEach(function(l) { T.sel[l.key] = usable(l); });
                     if (act === 'none') T.sel = {};
                     if (act === 'expand') T.collapsed = {};
                     if (act === 'fold') {
@@ -433,7 +500,8 @@ SESSION_TREE_JS = r"""
                     var selfRow = id.slice(-6) === '::self';
                     var node = findNode(T, selfRow ? id.slice(0, -6) : id);
                     if (!node) return;
-                    var list = selfRow ? [node.leaf] : visibleLeaves(T, node, parentPathOf(T, node.id), []);
+                    var list = (selfRow ? [node.leaf] : visibleLeaves(T, node, parentPathOf(T, node.id), [])).filter(usable);
+                    if (!list.length) return;
                     var to = checkState(T, list) !== 'all';
                     list.forEach(function(l) { T.sel[l.key] = to; });
                     render(root); post(root);
@@ -455,7 +523,7 @@ SESSION_TREE_JS = r"""
 
 SESSION_TREE_CSS = """
             /* Session tree picker (ui/session_tree.py) */
-            #mb-tree-state, #mb-meta-tree-state, #mb-meta-choices { display: none !important; }
+            #mb-tree-state, #mb-tree-mark, #mb-meta-tree-state, #mb-meta-choices { display: none !important; }
             .mb-session-tree { display: grid; gap: 8px; font-size: 13px; }
             .mb-session-tree .mbt-loading { color: var(--body-text-color-subdued); padding: 8px; }
             .mb-session-tree .mbt-toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
@@ -531,6 +599,27 @@ SESSION_TREE_CSS = """
             }
             .mb-session-tree .mbt-bar i { display: block; height: 100%; background: #2e9e5b; }
             .mb-session-tree .mbt-extra { font-size: 11.5px; }
+            /* The session-folder rule: rows it leaves out, mark buttons, the deployment tag. */
+            .mb-session-tree .mbt-row.mbt-skip { color: var(--body-text-color-subdued); font-weight: 400; }
+            .mb-session-tree .mbt-row.mbt-skip .mbt-cells { opacity: .6; }
+            .mb-session-tree .mbt-row.mbt-skip input[type="checkbox"] { cursor: not-allowed; opacity: .4; }
+            .mb-session-tree .mbt-skiptxt { color: var(--body-text-color-subdued); font-style: italic; }
+            .mb-session-tree .mbt-mark {
+                font: inherit; font-size: 11px; font-weight: 600; margin-left: 8px; padding: 1px 7px; border-radius: 5px; cursor: pointer;
+                border: 1px solid var(--border-color-primary); background: var(--block-background-fill); color: var(--body-text-color);
+            }
+            .mb-session-tree .mbt-mark:hover { border-color: var(--color-accent); color: var(--color-accent); }
+            .mb-session-tree .mbt-mark:disabled { opacity: .6; cursor: progress; }
+            .mb-session-tree .mbt-mark.mbt-hover { display: none; }
+            .mb-session-tree .mbt-row:hover .mbt-mark.mbt-hover, .mb-session-tree .mbt-row:focus-within .mbt-mark.mbt-hover { display: inline-block; }
+            .mb-session-tree .mbt-tag {
+                font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; margin-left: 8px; padding: 0 5px;
+                border-radius: 4px; border: 1px solid var(--border-color-primary); color: var(--body-text-color-subdued);
+            }
+            .mb-session-tree .mbt-missing {
+                display: grid; gap: 4px; padding: 8px 10px; font-size: 12px; border-radius: 6px;
+                border: 1px dashed var(--border-color-primary); background: var(--block-background-fill);
+            }
             .mb-session-tree .mbt-empty { padding: 14px; color: var(--body-text-color-subdued); }
             .mb-session-tree .mbt-foot { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: baseline; }
             .mb-session-tree .mbt-sum { font-size: 13px; }

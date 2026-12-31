@@ -493,55 +493,156 @@ def _prefix_variants(name: str, max_strips: int = 4) -> set:
     return variants
 
 
-def find_csv_match(input_path: str, metadata_path: str) -> dict:
-    """Finds a CSV row whose 'deployment_name' matches any ancestor folder of
-    input_path (up to 5 levels up).
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_NIGHT_DATE_RE = re.compile(r"(?:^|[_-])(\d{4}-\d{2}-\d{2})$")
 
-    Both sides are prefix-stripped repeatedly so that names like
-    'MarburgBioBlitz_bigpole_TalkApe_2026-06-01' match a folder called
-    'TalkApe_2026-06-01', and vice versa.  Matching is case-insensitive.
 
-    Returns:
-        dict: The first matching row, or {} if no match is found.
+def _night_date(folder_name: str):
+    """The date a night folder's name ends in (``liftPanga_2026-10-30``), or None."""
+    match = _NIGHT_DATE_RE.search((folder_name or "").strip())
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _possible_dates(text: str) -> dict:
+    """The dates a field-sheet cell can mean, by how it is read: ``iso``, or ``mdy`` and
+    ``dmy`` for ``10/27/2026`` / ``27.10.2026`` (Google Sheets writes its owner's order)."""
+    text = (text or "").strip()
+    match = _ISO_DATE_RE.search(text)
+    if match:
+        try:
+            return {"iso": datetime.strptime(match.group(0), "%Y-%m-%d").date()}
+        except ValueError:
+            return {}
+    match = re.match(r"(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4})", text)
+    if not match:
+        return {}
+    first, second, year = (int(part) for part in match.groups())
+    dates = {}
+    for order, month, day in (("mdy", first, second), ("dmy", second, first)):
+        try:
+            dates[order] = datetime(year, month, day).date()
+        except ValueError:
+            pass
+    return dates
+
+
+def deployment_dates(row: dict):
+    """``(deploy, collect)`` dates of a field-sheet row; either is None when it can't be read.
+
+    The deploy date comes from the end of the deployment name, else the deploy column.
+    Comparing the two also shows whether the sheet writes month or day first.
     """
-    # Walk up up to 5 ancestor levels, collecting name variants from each level.
-    folder_variants: set = set()
+    named = _night_date(row.get("deployment_name") or "")
+    column = _possible_dates(get_aliased(row, "deployment_date"))
+    deploy = named or column.get("iso") or column.get("mdy") or column.get("dmy")
+    order = next((o for o, date in column.items() if o != "iso" and date == deploy), None)
+
+    collect = _possible_dates(get_aliased(row, "collect_date"))
+    if "iso" in collect:
+        return deploy, collect["iso"]
+    readings = [collect[order]] if order in collect and len(set(column.values())) > 1 else list(collect.values())
+    # A box is collected on or after the day it was put out.
+    readings = [date for date in readings if deploy is None or date >= deploy]
+    return deploy, min(readings) if readings else None
+
+
+def _plain(text: str) -> str:
+    """Letters and digits only, lower case: "Juan Grande stream" and "JuanGrandestream" agree."""
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+
+
+def _read_field_sheet(metadata_path: str) -> list:
+    """The field sheet's rows, with normalized column names.
+
+    Forms that were edited can end up with two columns of the same name (``attractor2``
+    twice). csv.DictReader keeps only the last, even when it is blank, so for each name
+    this keeps the first cell that has something in it.
+    """
+    rows = []
+    with open(metadata_path, mode="r", newline="", encoding="utf-8-sig") as csvfile:
+        reader = csv.reader(csvfile)
+        headers = [_normalize_key(header) for header in next(reader, [])]
+        for cells in reader:
+            row = {header: "" for header in headers if header}
+            for header, cell in zip(headers, cells):
+                if header and not row[header]:
+                    row[header] = cell.strip()
+            rows.append(row)
+    return rows
+
+
+def find_csv_match(input_path: str, metadata_path: str) -> dict:
+    """The field-sheet row for a night folder, or {} if there is none.
+
+    A row fits when either:
+      * its ``deployment_name`` matches the folder or one up to 4 levels above it. Both
+        are prefix-stripped, so 'MarburgBioBlitz_bigpole_TalkApe_2026-06-01' matches
+        'TalkApe_2026-06-01'. Matching is case-insensitive;
+      * its device is named in the folders and the night falls between its deploy and
+        collect dates. Deployment names carry only the day the box was put out, so this is
+        what finds every night after the first.
+
+    When several fit, in order: a deployment name on a folder above the night, a site
+    named in the folders, a name matching the night folder, then the latest deployment.
+    """
+    # Walk up to 5 levels: the night folder, then the folders above it.
+    names = []
     path = os.path.realpath(input_path)
     for _ in range(5):
         name = os.path.basename(path).strip()
         if not name:
             break
-        folder_variants |= _prefix_variants(name)
+        names.append(name)
         path = os.path.dirname(path)
 
-    matches = []
-    print(f"scanning for metadata matches... (folder variants: {sorted(folder_variants)})")
+    own_variants = _prefix_variants(names[0]) if names else set()
+    above_variants = set().union(*(_prefix_variants(name) for name in names[1:]))
+    words = {word for name in names for word in re.split(r"[_\s]+", name.lower()) if word}
+    plain_names = [_plain(name) for name in names]
+    night = _night_date(names[0]) if names else None
 
-    with open(metadata_path, mode="r", newline="", encoding="utf-8") as csvfile:
-        reader = csv.DictReader(csvfile)
-        for row in reader:
-            row = _normalize_row(row)
-            dep_name = (row.get("deployment_name") or "").strip()
-            if not dep_name:
-                continue
+    fits = []
+    device_known = False
+    for row in _read_field_sheet(metadata_path):
+        dep_name = (row.get("deployment_name") or "").strip()
+        dep_variants = _prefix_variants(dep_name) if dep_name else set()
+        above = bool(above_variants & dep_variants)
+        own = bool(own_variants & dep_variants)
 
-            dep_variants = _prefix_variants(dep_name)
+        device = (get_aliased(row, "device_name") or get_aliased(row, "device")).lower()
+        deploy, collect = deployment_dates(row)
+        same_device = bool(device) and device in words
+        device_known = device_known or same_device
+        in_dates = bool(same_device and night and deploy and collect and deploy <= night <= collect)
+        if not (above or own or in_dates):
+            continue
+        site = _plain(get_aliased(row, "site"))
+        site_named = len(site) >= 3 and any(site in name for name in plain_names)
+        started = deploy.toordinal() if deploy else 0
+        fits.append(((above, site_named, own, started), above or own, deploy, collect, row))
 
-            if folder_variants & dep_variants:
-                matches.append(row)
+    if not fits:
+        print(f"❌ No metadata match found for '{os.path.basename(input_path)}' in {metadata_path}")
+        if night and device_known:
+            print(f"   The sheet has this device, but no deployment whose deploy_date to collect_date includes {night}.")
+        else:
+            print(f"   Looked for a deployment_name or device_name matching these folders: {names}")
+        return {}
 
-    if not matches:
-        print(
-            f"❌ No metadata match found for '{os.path.basename(input_path)}' in {metadata_path}\n"
-            f"   Searched ancestor variants: {sorted(folder_variants)}\n"
-            f"   Metadata fields will be empty."
-        )
-    elif len(matches) > 1:
-        names = [m.get("deployment_name", "?") for m in matches]
-        print(f"⚠️ Warning: Multiple CSV matches found {names}, using the first one.")
-    else:
-        print(f"✅ Matched deployment_name = '{matches[0].get('deployment_name')}'")
-    return matches[0] if matches else {}
+    best = max(fit[0] for fit in fits)
+    top = [fit for fit in fits if fit[0] == best]
+    _, by_name, deploy, collect, row = top[0]
+    if len(top) > 1:
+        print(f"⚠️ Warning: {len(top)} rows of the sheet fit equally well "
+              f"({[fit[4].get('deployment_name') for fit in top]}), using the first one.")
+    how = "by name" if by_name else f"by device and dates, {deploy} to {collect}"
+    print(f"✅ Matched deployment_name = '{row.get('deployment_name')}' ({how})")
+    return row
 
 
 def find_csv_match_old_onlyparent(input_path: str, metadata_path: str) -> dict:

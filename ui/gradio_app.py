@@ -3433,7 +3433,7 @@ def run_metadata(
             selected_folders=target_folders,
             runner=Mothbot_InsertMetadata.run,
             start_message="---🔍 Running METADATA for {folder} ---\n",
-            success_message="✅ Insert Metadata completed for {folder}\n",
+            success_message="--- Insert Metadata finished for {folder} ---\n",
             finish_message="------ Insert Metadata processing finished ------",
             kwargs_builder=lambda folder, dataset_root, _meta=manual_meta: {
                 "input_path": folder,
@@ -3448,7 +3448,7 @@ def run_metadata(
             selected_folders=selected_folders,
             runner=Mothbot_InsertMetadata.run,
             start_message="---🔍 Running METADATA for {folder} ---\n",
-            success_message="✅ Insert Metadata completed for {folder}\n",
+            success_message="--- Insert Metadata finished for {folder} ---\n",
             finish_message="------ Insert Metadata processing finished ------",
             kwargs_builder=lambda folder, dataset_root: {
                 "input_path": folder,
